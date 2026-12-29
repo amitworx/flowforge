@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime
 import math
 import re
+import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -210,7 +211,11 @@ class BudgetScope:
 
 @dataclass(frozen=True)
 class BudgetSettings:
-    """Versionable, bounded budget configuration limits."""
+    """Versionable, bounded budget configuration limits.
+
+    max_calls, max_total_tokens and max_estimated_cost_micros cap the running total of a scope.
+    max_prompt_tokens and max_completion_tokens cap the estimate of each single request.
+    """
 
     scope: BudgetScope
     version: int = 1
@@ -407,7 +412,8 @@ class UsageLedgerEntry:
     """Single immutable audit log entry in the AI usage ledger."""
 
     entry_id: str
-    event_type: str  # "reservation", "settlement", "release", "denial"
+    # "reservation", "settlement", "settlement_overrun", "release", "expiration", "denial"
+    event_type: str
     idempotency_key: str
     scope: BudgetScope
     provider: str
@@ -425,3 +431,20 @@ class UsageLedgerEntry:
             raise AIGovernanceError("timestamp must be timezone-aware (UTC)")
         object.__setattr__(self, "audit_metadata", sanitize_audit_metadata(self.audit_metadata))
         object.__setattr__(self, "notes", sanitize_note(self.notes))
+
+
+def expiration_ledger_entry(res: ReservationRecord, now: datetime.datetime) -> UsageLedgerEntry:
+    """Audit entry for an undispatched reservation whose capacity is reclaimed after expiry."""
+    return UsageLedgerEntry(
+        entry_id=str(uuid.uuid4()),
+        event_type="expiration",
+        idempotency_key=res.idempotency_key,
+        scope=res.scope,
+        provider=res.provider,
+        model=res.model,
+        timestamp=now,
+        tokens_delta=0,
+        cost_micros_delta=0,
+        calls_delta=0,
+        notes="Expired before dispatch; reserved capacity returned",
+    )

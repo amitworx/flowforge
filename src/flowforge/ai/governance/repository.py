@@ -26,7 +26,10 @@ class BudgetRepository(Protocol):
     """Persistence-neutral protocol for transactional, isolated budget state operations."""
 
     def get_budget_settings(self, scope: BudgetScope) -> BudgetSettings | None:
-        """Fetch budget settings for a specific scope, or None if none configured."""
+        """Fetch budget settings for a specific scope, or None if none configured.
+
+        Raises AIGovernanceError if the settings cannot be read, so callers fail closed.
+        """
         ...
 
     def set_budget_settings(self, settings: BudgetSettings) -> None:
@@ -90,6 +93,8 @@ class BudgetRepository(Protocol):
         If idempotency_key matches an existing reservation in this scope with identical parameters,
         returns (existing_record, True). If parameters conflict or cross-tenant key reuse is attempted,
         raises AIDuplicateSettlementError.
+        Reservations past expires_at (as of created_at) that are still pending and not dispatched
+        are first marked EXPIRED and their capacity returned at every scope level.
         If limits exceeded, raises AIBudgetExhaustedError fail-closed without mutating counters.
         """
         ...

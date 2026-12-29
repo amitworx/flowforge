@@ -21,6 +21,14 @@ This module (`src/flowforge/ai/governance`) provides a pure, persistence-neutral
 - Every settlement requires an `idempotency_key`. Redeliveries (e.g. from Celery task retries) with identical settlement parameters return the existing `SettlementRecord`. Conflicting settlements raise `AIDuplicateSettlementError`.
 - Duplicate settlement of an already finalized reservation with differing parameters is strictly prohibited fail-closed.
 
+- The overrun fields of a settlement are derived from usage at that moment, so they are not compared on a retry. If the first settlement raised the overrun error, an identical retry raises it again.
+
+## 3a. Limits and Expiry
+- `max_calls`, `max_total_tokens` and `max_estimated_cost_micros` cap the running total of a scope.
+- `max_prompt_tokens` and `max_completion_tokens` cap the estimate of each single request, at every scope level. They are checked when reserving, not when settling.
+- A reservation past `expires_at` that is still `pending` and `not_dispatched` is marked `expired` by the next accepted reservation, which returns its capacity at every scope level and appends an `expiration` ledger entry. It can no longer be dispatched or settled, so callers that use a TTL must record `dispatch_started` before calling the provider.
+- Anything already dispatched keeps its capacity reserved until it is settled.
+
 ## 4. PostgreSQL / Durable Transaction & Fencing Requirements (Contract for M0-018B2)
 When implementing the durable PostgreSQL repository in M0-018B2, the following requirements MUST be met:
 1. **Row-level Locking**: `SELECT ... FOR UPDATE` on the budget settings and aggregate tracking rows within an isolated database transaction (`transaction.atomic`).

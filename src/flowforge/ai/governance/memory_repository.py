@@ -7,6 +7,7 @@ and idempotency checking.
 
 from __future__ import annotations
 
+import dataclasses
 import datetime
 import math
 import threading
@@ -32,6 +33,7 @@ from flowforge.ai.governance.models import (
     SettlementRecord,
     SettlementType,
     UsageLedgerEntry,
+    expiration_ledger_entry,
 )
 
 
@@ -216,6 +218,18 @@ class InMemoryBudgetRepository:
             if reservation_id in self._reservations:
                 raise AIGovernanceError("Reservation identifier already exists")
 
+            # Expired, undispatched reservations no longer count. They are only marked expired
+            # once this request is accepted, so a refusal leaves all state unchanged.
+            expired = [
+                r
+                for r in self._reservations.values()
+                if r.status == ReservationStatus.PENDING
+                and r.dispatch_status == DispatchStatus.NOT_DISPATCHED
+                and r.expires_at is not None
+                and r.expires_at < created_at
+            ]
+            expired_ids = {r.reservation_id for r in expired}
+
             # Check limits across scope and all ancestor scopes under this exact lock!
             scopes_to_check = [scope, *ancestor_scopes]
             for s in scopes_to_check:
@@ -224,7 +238,33 @@ class InMemoryBudgetRepository:
                     continue
 
                 settled_calls, settled_tokens, settled_cost = self._get_usage_unlocked(s)
-                res_calls, res_tokens, res_cost = self._get_active_reserved_unlocked(s)
+                res_calls, res_tokens, res_cost = self._get_active_reserved_unlocked(
+                    s, exclude=expired_ids
+                )
+
+                if (
+                    settings.max_prompt_tokens is not None
+                    and estimated_prompt_tokens > settings.max_prompt_tokens
+                ):
+                    raise AIBudgetExhaustedError(
+                        "Request exceeds the per-request prompt limit",
+                        limit_name="max_prompt_tokens",
+                        requested_value=estimated_prompt_tokens,
+                        limit_value=settings.max_prompt_tokens,
+                        scope_key=s.key,
+                    )
+
+                if (
+                    settings.max_completion_tokens is not None
+                    and estimated_completion_tokens > settings.max_completion_tokens
+                ):
+                    raise AIBudgetExhaustedError(
+                        "Request exceeds the per-request completion limit",
+                        limit_name="max_completion_tokens",
+                        requested_value=estimated_completion_tokens,
+                        limit_value=settings.max_completion_tokens,
+                        scope_key=s.key,
+                    )
 
                 if (
                     settings.max_calls is not None
@@ -284,6 +324,12 @@ class InMemoryBudgetRepository:
                 expires_at=expires_at,
                 audit_metadata=audit_metadata or {},
             )
+            for r in expired:
+                self._reservations[r.reservation_id] = dataclasses.replace(
+                    r, status=ReservationStatus.EXPIRED
+                )
+                self._ledger.append(expiration_ledger_entry(r, created_at))
+
             self._reservations[reservation_id] = record
             self._reservation_idempotency[scoped_key] = reservation_id
             self._global_reservation_idempotency[idempotency_key] = reservation_id
@@ -307,12 +353,18 @@ class InMemoryBudgetRepository:
                 settled_cost += s.actual_cost_micros
         return (total_calls, settled_tokens, settled_cost)
 
-    def _get_active_reserved_unlocked(self, scope: BudgetScope) -> tuple[int, int, int]:
+    def _get_active_reserved_unlocked(
+        self, scope: BudgetScope, exclude: set[str]
+    ) -> tuple[int, int, int]:
         calls = 0
         tokens = 0
         cost = 0
         for r in self._reservations.values():
-            if r.status == ReservationStatus.PENDING and self._matches_scope(r.scope, scope):
+            if (
+                r.status == ReservationStatus.PENDING
+                and r.reservation_id not in exclude
+                and self._matches_scope(r.scope, scope)
+            ):
                 calls += 1
                 tokens += r.estimated_total_tokens
                 cost += r.estimated_cost_micros

@@ -48,6 +48,7 @@ from flowforge.ai.governance.models import (
     SettlementRecord,
     SettlementType,
     UsageLedgerEntry,
+    expiration_ledger_entry,
     sanitize_audit_metadata,
     sanitize_note,
 )
@@ -231,6 +232,49 @@ class PostgreSQLBudgetRepository(BudgetRepository):
                 locked[k] = counter
         return locked
 
+    def _reclaim_expired_reservations(self, now: datetime.datetime) -> bool:
+        """Expires overdue, never-dispatched reservations and returns their capacity.
+
+        The caller must hold the counter locks. Every transaction locks the GLOBAL counter first,
+        so holding it makes updating any other counter here wait-free. Settle, release and
+        dispatch lock a reservation before the counters, so rows they hold are skipped, never
+        waited for; a skipped row is reclaimed by a later request if it is still overdue.
+        """
+        expired = [
+            self._reservation_to_record(m)
+            for m in AIReservationModel.objects.select_for_update(skip_locked=True).filter(
+                status=ReservationStatus.PENDING.value,
+                dispatch_status=DispatchStatus.NOT_DISPATCHED.value,
+                expires_at__lt=now,
+            )
+        ]
+        if not expired:
+            return False
+
+        freed: dict[str, tuple[int, int, int]] = {}
+        for r in expired:
+            for key in {s.key for s in [r.scope, *r.scope.get_ancestor_scopes()]}:
+                calls, tokens, cost = freed.get(key, (0, 0, 0))
+                freed[key] = (
+                    calls + 1,
+                    tokens + r.estimated_total_tokens,
+                    cost + r.estimated_cost_micros,
+                )
+        for key, (calls, tokens, cost) in freed.items():
+            AIBudgetScopeCounter.objects.filter(scope_key=key).update(
+                reserved_calls=F("reserved_calls") - calls,
+                reserved_tokens=F("reserved_tokens") - tokens,
+                reserved_cost_micros=F("reserved_cost_micros") - cost,
+            )
+
+        AIReservationModel.objects.filter(
+            reservation_id__in=[r.reservation_id for r in expired]
+        ).update(status=ReservationStatus.EXPIRED.value)
+        AIUsageLedgerModel.objects.bulk_create(
+            self._ledger_model(expiration_ledger_entry(r, now)) for r in expired
+        )
+        return True
+
     # -------------------------------------------------------------------------
     # Budget Settings
     # -------------------------------------------------------------------------
@@ -254,7 +298,8 @@ class PostgreSQLBudgetRepository(BudgetRepository):
                 allow_overrun=m.allow_overrun,
             )
         except Exception:
-            return None
+            # Fail closed: treating this as "no settings" would drop limits and denied providers.
+            raise AIGovernanceError("Budget settings could not be read") from None
 
     def set_budget_settings(self, settings: BudgetSettings) -> None:
         AIBudgetSettingsModel.objects.update_or_create(
@@ -438,37 +483,37 @@ class PostgreSQLBudgetRepository(BudgetRepository):
         and updates counters and ledger inside a single database transaction.
         """
 
+        def _replay(existing: AIReservationModel) -> tuple[ReservationRecord, bool]:
+            # Tenant authorization check
+            if existing.tenant_id != scope.tenant_id or existing.scope_key != scope.key:
+                raise AIDuplicateSettlementError(
+                    existing.reservation_id,
+                    "Idempotency key reused across different tenant or scope",
+                )
+
+            # Strict parameter matching
+            if (
+                existing.provider == provider
+                and existing.model == model
+                and existing.estimated_prompt_tokens == estimated_prompt_tokens
+                and existing.estimated_completion_tokens == estimated_completion_tokens
+                and existing.estimated_total_tokens == estimated_total_tokens
+                and existing.estimated_cost_micros == estimated_cost_micros
+                and existing.attempt_number == attempt_number
+            ):
+                return (self._reservation_to_record(existing), True)
+            raise AIDuplicateSettlementError(
+                existing.reservation_id,
+                "Idempotency key reused with conflicting reservation parameters",
+            )
+
         def _txn() -> tuple[ReservationRecord, bool]:
             with transaction.atomic():
                 # 1. Check idempotency collision / replay
-                existing = (
-                    AIReservationModel.objects.select_for_update()
-                    .filter(idempotency_key=idempotency_key)
-                    .first()
-                )
+                by_key = AIReservationModel.objects.filter(idempotency_key=idempotency_key)
+                existing = by_key.select_for_update().first()
                 if existing:
-                    # Tenant authorization check
-                    if existing.tenant_id != scope.tenant_id or existing.scope_key != scope.key:
-                        raise AIDuplicateSettlementError(
-                            existing.reservation_id,
-                            "Idempotency key reused across different tenant or scope",
-                        )
-
-                    # Strict parameter matching
-                    if (
-                        existing.provider == provider
-                        and existing.model == model
-                        and existing.estimated_prompt_tokens == estimated_prompt_tokens
-                        and existing.estimated_completion_tokens == estimated_completion_tokens
-                        and existing.estimated_total_tokens == estimated_total_tokens
-                        and existing.estimated_cost_micros == estimated_cost_micros
-                        and existing.attempt_number == attempt_number
-                    ):
-                        return (self._reservation_to_record(existing), True)
-                    raise AIDuplicateSettlementError(
-                        existing.reservation_id,
-                        "Idempotency key reused with conflicting reservation parameters",
-                    )
+                    return _replay(existing)
 
                 if AIReservationModel.objects.filter(reservation_id=reservation_id).exists():
                     raise AIGovernanceError("Reservation identifier already exists")
@@ -482,6 +527,15 @@ class PostgreSQLBudgetRepository(BudgetRepository):
                 )
                 locked_counters = self._ensure_and_lock_counters(combined_scopes)
 
+                # A concurrent request may have used the key while this one waited for the locks.
+                # Read without locking: waiting for a reservation here could deadlock with settle.
+                existing = by_key.first()
+                if existing:
+                    return _replay(existing)
+
+                if self._reclaim_expired_reservations(created_at):
+                    locked_counters = self._ensure_and_lock_counters(combined_scopes)
+
                 # 3. Check budget limits across all hierarchy levels
                 for s in combined_scopes:
                     settings_m = AIBudgetSettingsModel.objects.filter(scope_key=s.key).first()
@@ -492,6 +546,30 @@ class PostgreSQLBudgetRepository(BudgetRepository):
                     current_calls = c.settled_calls + c.reserved_calls
                     current_tokens = c.settled_tokens + c.reserved_tokens
                     current_cost = c.settled_cost_micros + c.reserved_cost_micros
+
+                    if (
+                        settings_m.max_prompt_tokens is not None
+                        and estimated_prompt_tokens > settings_m.max_prompt_tokens
+                    ):
+                        raise AIBudgetExhaustedError(
+                            "Request exceeds the per-request prompt limit",
+                            limit_name="max_prompt_tokens",
+                            requested_value=estimated_prompt_tokens,
+                            limit_value=settings_m.max_prompt_tokens,
+                            scope_key=s.key,
+                        )
+
+                    if (
+                        settings_m.max_completion_tokens is not None
+                        and estimated_completion_tokens > settings_m.max_completion_tokens
+                    ):
+                        raise AIBudgetExhaustedError(
+                            "Request exceeds the per-request completion limit",
+                            limit_name="max_completion_tokens",
+                            requested_value=estimated_completion_tokens,
+                            limit_value=settings_m.max_completion_tokens,
+                            scope_key=s.key,
+                        )
 
                     if (
                         settings_m.max_calls is not None
@@ -925,8 +1003,9 @@ class PostgreSQLBudgetRepository(BudgetRepository):
     # Ledger Append & Query
     # -------------------------------------------------------------------------
 
-    def _persist_ledger_entry(self, entry: UsageLedgerEntry) -> None:
-        AIUsageLedgerModel.objects.create(
+    @staticmethod
+    def _ledger_model(entry: UsageLedgerEntry) -> AIUsageLedgerModel:
+        return AIUsageLedgerModel(
             entry_id=entry.entry_id,
             event_type=entry.event_type,
             idempotency_key=entry.idempotency_key,
@@ -946,6 +1025,9 @@ class PostgreSQLBudgetRepository(BudgetRepository):
             notes=sanitize_note(entry.notes),
             audit_metadata=sanitize_audit_metadata(entry.audit_metadata),
         )
+
+    def _persist_ledger_entry(self, entry: UsageLedgerEntry) -> None:
+        self._ledger_model(entry).save(force_insert=True)
 
     def append_ledger_entry(self, entry: UsageLedgerEntry) -> None:
         self._persist_ledger_entry(entry)
