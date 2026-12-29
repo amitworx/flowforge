@@ -9,6 +9,8 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
+from flowforge.core.storable import find_unstorable_value
+
 MAX_UPLOAD_SIZE_BYTES = 1024 * 1024  # 1 MiB conservative cap
 MAX_ROW_COUNT = 1000  # 1000 records cap
 
@@ -117,6 +119,9 @@ def parse_and_normalize_stream(
 
 def _parse_csv(text: str, filename: str) -> ParseResult:
     """Parse and normalize CSV data preserving string representations."""
+    if "\x00" in text:
+        raise IngestionError("CSV content contains a null character, which is not supported.")
+
     # Use StringIO with strict csv reader (strict=True rejects unescaped/unterminated quotes)
     sio = io.StringIO(text, newline="")
     try:
@@ -198,6 +203,12 @@ def _parse_json(text: str, filename: str) -> ParseResult:
 
     if len(data) > MAX_ROW_COUNT:
         raise IngestionError(f"JSON record count exceeds maximum limit of {MAX_ROW_COUNT} records.")
+
+    # Check before any other validation, whose messages may echo column names
+    for idx, item in enumerate(data):
+        reason = find_unstorable_value(item)
+        if reason:
+            raise IngestionError(f"Unsupported value in record at index {idx}: {reason}.")
 
     # Collect consistent scalar keys across all objects with deterministic ordering
     column_order: list[str] = []
