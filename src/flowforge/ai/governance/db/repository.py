@@ -636,6 +636,25 @@ class PostgreSQLBudgetRepository(BudgetRepository):
         and updates reservation status inside a single transaction.
         """
 
+        def _replay(existing: AISettlementModel) -> tuple[SettlementRecord, bool]:
+            # Overrun fields are derived from usage at settlement time, so they are not compared.
+            if (
+                existing.idempotency_key == idempotency_key
+                and existing.reservation_id == reservation_id
+                and existing.actual_prompt_tokens == actual_prompt_tokens
+                and existing.actual_completion_tokens == actual_completion_tokens
+                and existing.actual_total_tokens == actual_total_tokens
+                and existing.actual_cost_micros == actual_cost_micros
+                and existing.settlement_type == settlement_type.value
+                and existing.attempt_number == attempt_number
+                and math.isclose(existing.duration_seconds, duration_seconds, rel_tol=1e-5)
+            ):
+                return (self._settlement_to_record(existing), True)
+            raise AIDuplicateSettlementError(
+                reservation_id,
+                "Conflicting settlement parameters for idempotency key",
+            )
+
         def _txn() -> tuple[SettlementRecord, bool]:
             with transaction.atomic():
                 # 1. Check settlement idempotency
@@ -645,26 +664,7 @@ class PostgreSQLBudgetRepository(BudgetRepository):
                     .first()
                 )
                 if existing_s:
-                    if (
-                        existing_s.reservation_id == reservation_id
-                        and existing_s.actual_prompt_tokens == actual_prompt_tokens
-                        and existing_s.actual_completion_tokens == actual_completion_tokens
-                        and existing_s.actual_total_tokens == actual_total_tokens
-                        and existing_s.actual_cost_micros == actual_cost_micros
-                        and existing_s.settlement_type == settlement_type.value
-                        and existing_s.attempt_number == attempt_number
-                        and existing_s.overrun_marker == overrun_marker.value
-                        and existing_s.overrun_tokens == overrun_tokens
-                        and existing_s.overrun_cost_micros == overrun_cost_micros
-                        and math.isclose(
-                            existing_s.duration_seconds, duration_seconds, rel_tol=1e-5
-                        )
-                    ):
-                        return (self._settlement_to_record(existing_s), True)
-                    raise AIDuplicateSettlementError(
-                        reservation_id,
-                        "Conflicting settlement parameters for idempotency key",
-                    )
+                    return _replay(existing_s)
 
                 # 2. Lock reservation
                 res = (
@@ -679,8 +679,8 @@ class PostgreSQLBudgetRepository(BudgetRepository):
                     existing = AISettlementModel.objects.filter(
                         reservation_id=reservation_id
                     ).first()
-                    if existing and existing.idempotency_key == idempotency_key:
-                        return (self._settlement_to_record(existing), True)
+                    if existing:
+                        return _replay(existing)
                     raise AIDuplicateSettlementError(reservation_id)
 
                 if res.status != ReservationStatus.PENDING.value:
@@ -949,6 +949,11 @@ class PostgreSQLBudgetRepository(BudgetRepository):
 
     def append_ledger_entry(self, entry: UsageLedgerEntry) -> None:
         self._persist_ledger_entry(entry)
+
+    def has_ledger_event(self, scope: BudgetScope, idempotency_key: str, event_type: str) -> bool:
+        return AIUsageLedgerModel.objects.filter(
+            scope_key=scope.key, idempotency_key=idempotency_key, event_type=event_type
+        ).exists()
 
     def get_ledger_entries(self, scope: BudgetScope, limit: int = 100) -> list[UsageLedgerEntry]:
         qs = AIUsageLedgerModel.objects.filter(scope_key=scope.key).order_by("timestamp")

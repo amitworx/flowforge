@@ -166,6 +166,7 @@ class BudgetRepository(Protocol):
         Deducts reserved allowance and increments settled usage.
         Guarantees exactly-once settlement:
         - If already settled with same idempotency_key and parameters, returns (existing, True).
+          The overrun fields are derived from usage at settlement time, so they are not compared.
         - If already settled with conflicting parameters, raises AIDuplicateSettlementError.
         - If attempt_number does not match reservation's attempt_number, raises AIStaleFencedAttemptError.
         """
@@ -203,6 +204,10 @@ class BudgetRepository(Protocol):
 
     def append_ledger_entry(self, entry: UsageLedgerEntry) -> None:
         """Append an audit entry to the immutable usage ledger."""
+        ...
+
+    def has_ledger_event(self, scope: BudgetScope, idempotency_key: str, event_type: str) -> bool:
+        """Return whether the ledger holds this event for exactly this scope and key."""
         ...
 
     def get_ledger_entries(self, scope: BudgetScope, limit: int = 100) -> list[UsageLedgerEntry]:

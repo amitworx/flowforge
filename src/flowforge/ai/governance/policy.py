@@ -273,55 +273,11 @@ class AIBudgetPolicyService:
             ):
                 overrun_marker = OverrunMarker.TIME_OVERRUN
 
-            # If overrun occurred and allow_overrun is False, raise AIBudgetExhaustedError after recording truthfully
-            if overrun_marker != OverrunMarker.NONE and not settings.allow_overrun:
-                settlement_id = str(uuid.uuid4())
-                ledger_entry = UsageLedgerEntry(
-                    entry_id=str(uuid.uuid4()),
-                    event_type="settlement_overrun",
-                    idempotency_key=idem_key,
-                    scope=res.scope,
-                    provider=res.provider,
-                    model=res.model,
-                    timestamp=now,
-                    tokens_delta=final_total,
-                    cost_micros_delta=final_cost,
-                    calls_delta=1 if settlement_type != SettlementType.ZERO_COST_REJECTED else 0,
-                    overrun_marker=overrun_marker,
-                    notes=f"Overrun: {overrun_tokens} tokens, {overrun_cost} micros",
-                    audit_metadata=audit_metadata or {},
-                )
-                self._repo.settle_reservation(
-                    settlement_id=settlement_id,
-                    reservation_id=reservation_id,
-                    idempotency_key=idem_key,
-                    settlement_type=settlement_type,
-                    actual_prompt_tokens=final_prompt,
-                    actual_completion_tokens=final_completion,
-                    actual_total_tokens=final_total,
-                    actual_cost_micros=final_cost,
-                    attempt_number=attempt_number,
-                    settled_at=now,
-                    overrun_marker=overrun_marker,
-                    overrun_tokens=overrun_tokens,
-                    overrun_cost_micros=overrun_cost,
-                    duration_seconds=duration_seconds,
-                    audit_metadata=audit_metadata,
-                    ledger_entry=ledger_entry,
-                )
-                raise AIBudgetExhaustedError(
-                    f"Settlement resulted in budget overrun ({overrun_marker.value})",
-                    limit_name="max_total_tokens",
-                    requested_value=final_total,
-                    current_value=projected_tokens,
-                    limit_value=settings.max_total_tokens or 0,
-                    scope_key=res.scope.key,
-                )
-
-        settlement_id = str(uuid.uuid4())
+        # A refused overrun is still recorded truthfully before the error is raised
+        refused = overrun_marker != OverrunMarker.NONE and not settings.allow_overrun
         ledger_entry = UsageLedgerEntry(
             entry_id=str(uuid.uuid4()),
-            event_type="settlement",
+            event_type="settlement_overrun" if refused else "settlement",
             idempotency_key=idem_key,
             scope=res.scope,
             provider=res.provider,
@@ -331,11 +287,15 @@ class AIBudgetPolicyService:
             cost_micros_delta=final_cost,
             calls_delta=1 if settlement_type != SettlementType.ZERO_COST_REJECTED else 0,
             overrun_marker=overrun_marker,
-            notes=f"Settled {final_total} tokens ({settlement_type.value})",
+            notes=(
+                f"Overrun: {overrun_tokens} tokens, {overrun_cost} micros"
+                if refused
+                else f"Settled {final_total} tokens ({settlement_type.value})"
+            ),
             audit_metadata=audit_metadata or {},
         )
-        record, _ = self._repo.settle_reservation(
-            settlement_id=settlement_id,
+        record, is_replayed = self._repo.settle_reservation(
+            settlement_id=str(uuid.uuid4()),
             reservation_id=reservation_id,
             idempotency_key=idem_key,
             settlement_type=settlement_type,
@@ -352,6 +312,26 @@ class AIBudgetPolicyService:
             audit_metadata=audit_metadata,
             ledger_entry=ledger_entry,
         )
+
+        if is_replayed:
+            # The values computed above already include the first settlement, so repeat the
+            # recorded outcome instead.
+            refused = self._repo.has_ledger_event(record.scope, idem_key, "settlement_overrun")
+
+        if refused:
+            token_limit = (settings.max_total_tokens if settings else None) or 0
+            if record.overrun_tokens:
+                current_tokens = token_limit + record.overrun_tokens
+            else:
+                current_tokens = self._repo.get_aggregate_usage(record.scope)[1]
+            raise AIBudgetExhaustedError(
+                f"Settlement resulted in budget overrun ({record.overrun_marker.value})",
+                limit_name="max_total_tokens",
+                requested_value=final_total,
+                current_value=current_tokens,
+                limit_value=token_limit,
+                scope_key=res.scope.key,
+            )
         return record
 
     def release(

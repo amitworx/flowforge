@@ -443,7 +443,8 @@ class InMemoryBudgetRepository:
 
             if existing_s_id:
                 existing = self._settlements[existing_s_id]
-                # Strict comparison across ALL settlement fields including duration
+                # Strict comparison across all caller-supplied settlement fields. Overrun fields
+                # are derived from usage at settlement time, so a retry may compute others.
                 if (
                     existing.reservation_id == reservation_id
                     and existing.actual_prompt_tokens == actual_prompt_tokens
@@ -452,9 +453,6 @@ class InMemoryBudgetRepository:
                     and existing.actual_cost_micros == actual_cost_micros
                     and existing.settlement_type == settlement_type
                     and existing.attempt_number == attempt_number
-                    and existing.overrun_marker == overrun_marker
-                    and existing.overrun_tokens == overrun_tokens
-                    and existing.overrun_cost_micros == overrun_cost_micros
                     and math.isclose(existing.duration_seconds, duration_seconds, rel_tol=1e-5)
                 ):
                     return (existing, True)
@@ -688,6 +686,15 @@ class InMemoryBudgetRepository:
     def append_ledger_entry(self, entry: UsageLedgerEntry) -> None:
         with self._lock:
             self._ledger.append(entry)
+
+    def has_ledger_event(self, scope: BudgetScope, idempotency_key: str, event_type: str) -> bool:
+        with self._lock:
+            return any(
+                e.scope == scope
+                and e.idempotency_key == idempotency_key
+                and e.event_type == event_type
+                for e in self._ledger
+            )
 
     def get_ledger_entries(self, scope: BudgetScope, limit: int = 100) -> list[UsageLedgerEntry]:
         with self._lock:
