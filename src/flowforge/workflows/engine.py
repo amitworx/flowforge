@@ -19,6 +19,7 @@ from flowforge.ai.safety import (
     validate_prompt_input,
     validate_response_output,
 )
+from flowforge.core.storable import find_unstorable_value
 
 
 class WorkflowExecutionError(Exception):
@@ -203,6 +204,11 @@ def validate_step_definitions(steps: Any) -> list[dict[str, Any]]:
         if not isinstance(step, dict):
             raise WorkflowExecutionError(f"Step {idx} must be a dictionary.")
 
+        # Check before any other validation, whose messages may echo step content
+        reason = find_unstorable_value(step, check_numbers=False)
+        if reason:
+            raise WorkflowExecutionError(f"Step {idx}: Unsupported value: {reason}.")
+
         op = step.get("op")
         if not op or not isinstance(op, str) or op not in ALLOWED_OPERATIONS:
             raise WorkflowExecutionError(
@@ -385,6 +391,11 @@ def validate_step_definitions(steps: Any) -> list[dict[str, Any]]:
                     raise WorkflowExecutionError(
                         f"Step {idx} (llm_generate): Invalid output_schema configuration."
                     ) from None
+
+        # Numbers last, so fields with their own range checks keep their specific messages
+        reason = find_unstorable_value(step)
+        if reason:
+            raise WorkflowExecutionError(f"Step {idx} ({op}): Unsupported value: {reason}.")
 
         validated.append(step)
     return validated
